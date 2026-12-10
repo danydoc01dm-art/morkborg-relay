@@ -50,6 +50,7 @@ wss.on('connection', (ws) => {
   const sid = 's_' + (nextSid++) + '_' + Math.random().toString(36).slice(2, 6);
   ws.sid = sid;
   ws.currentChannel = null;
+  ws.playerId = null;
   ws.isAlive = true;
 
   ws.on('pong', () => { ws.isAlive = true; });
@@ -62,9 +63,18 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    // A) Registrazione / Cambio Stanza: { setID: 'morkABCD', passwd: '...' }
+    // 0) Ping diretto 2-hop client <-> server per misura RTT istantanea
+    if (data.pingServer != null) {
+      if (ws.readyState === 1) {
+        ws.send(JSON.stringify({ pongServer: data.pingServer, SID: sid }));
+      }
+      return;
+    }
+
+    // A) Registrazione / Cambio Stanza: { setID: 'morkABCD', passwd: '...', playerId: '...' }
     if (data.setID) {
       const channel = String(data.setID).trim();
+      if (data.playerId) ws.playerId = String(data.playerId).trim();
       if (ws.currentChannel && rooms.has(ws.currentChannel)) {
         rooms.get(ws.currentChannel).delete(ws);
       }
@@ -85,6 +95,12 @@ wss.on('connection', (ws) => {
 
     // B) Broadcast alla stanza: { to: 'morkABCD', mb: '...' }
     if (data.to && data.mb) {
+      if (!ws.playerId && typeof data.mb === 'string') {
+        try {
+          const parsed = JSON.parse(data.mb);
+          if (parsed && parsed._sender) ws.playerId = String(parsed._sender);
+        } catch (e) {}
+      }
       const channel = String(data.to).trim();
       const targetRoom = rooms.get(channel);
       if (targetRoom) {
@@ -103,10 +119,34 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
-    if (ws.currentChannel && rooms.has(ws.currentChannel)) {
-      const set = rooms.get(ws.currentChannel);
+    const ch = ws.currentChannel;
+    const pid = ws.playerId;
+    if (ch && rooms.has(ch)) {
+      const set = rooms.get(ch);
       set.delete(ws);
-      if (set.size === 0) rooms.delete(ws.currentChannel);
+      if (set.size === 0) {
+        rooms.delete(ch);
+      } else if (pid) {
+        let stillPresent = false;
+        for (const client of set) {
+          if (client.readyState === 1 && client.playerId === pid) {
+            stillPresent = true;
+            break;
+          }
+        }
+        if (!stillPresent) {
+          const envelope = JSON.stringify({
+            FROM: sid,
+            to: ch,
+            mb: JSON.stringify({ type: 'leave', id: pid, _sender: 'relay-server' })
+          });
+          for (const client of set) {
+            if (client.readyState === 1) {
+              client.send(envelope);
+            }
+          }
+        }
+      }
     }
   });
 
